@@ -13,6 +13,64 @@ type TokenResolver interface {
 	ResolveUID(ctx context.Context, token string) (string, error)
 }
 
+// UserAuthContext holds server-verified user identity and space memberships
+// returned by /v1/auth/verify?include=context.
+type UserAuthContext struct {
+	UID             string
+	Spaces          []string
+	ContextIncluded bool
+	ContextError    bool
+	SpacesTruncated bool
+}
+
+// UserContextResolver is an optional extension of TokenResolver that resolves
+// both the user ID and the user's server-authoritative space memberships in
+// a single verification call. Existing mocks that only implement TokenResolver
+// remain source-compatible.
+type UserContextResolver interface {
+	TokenResolver
+	ResolveUser(ctx context.Context, token string) (UserAuthContext, error)
+}
+
+// SpaceMembershipChecker verifies whether userID is an active member of spaceID.
+// Used as an optional fallback (e.g. when /v1/auth/verify reports spaces_truncated
+// or when an auth resolver does not implement UserContextResolver).
+type SpaceMembershipChecker interface {
+	IsSpaceMember(ctx context.Context, userID, spaceID string) (bool, error)
+}
+
+const (
+	ctxKeyUserSpaces          = "user_spaces"
+	ctxKeyUserSpacesVerified  = "user_spaces_verified"
+	ctxKeyUserSpacesTruncated = "user_spaces_truncated"
+)
+
+func resolveAuthContext(ctx context.Context, resolver TokenResolver, token string) (UserAuthContext, bool, error) {
+	if resolver == nil || token == "" {
+		return UserAuthContext{}, false, nil
+	}
+	if ctxResolver, ok := resolver.(UserContextResolver); ok {
+		authCtx, err := ctxResolver.ResolveUser(ctx, token)
+		return authCtx, true, err
+	}
+	uid, err := resolver.ResolveUID(ctx, token)
+	return UserAuthContext{UID: uid}, false, err
+}
+
+func setResolvedSpaceContext(c *gin.Context, authCtx UserAuthContext) {
+	spaceSet := make(map[string]struct{})
+	if authCtx.ContextIncluded && !authCtx.ContextError {
+		for _, sid := range authCtx.Spaces {
+			if sid = strings.TrimSpace(sid); sid != "" {
+				spaceSet[sid] = struct{}{}
+			}
+		}
+	}
+	c.Set(ctxKeyUserSpaces, spaceSet)
+	c.Set(ctxKeyUserSpacesVerified, true)
+	c.Set(ctxKeyUserSpacesTruncated, authCtx.ContextIncluded && !authCtx.ContextError && authCtx.SpacesTruncated)
+}
+
 type BotIdentity struct {
 	BotUID   string
 	OwnerUID string
@@ -82,7 +140,7 @@ func AuthMiddleware(resolver TokenResolver) gin.HandlerFunc {
 		userID := ""
 
 		if token != "" && resolver != nil {
-			uid, err := resolver.ResolveUID(c.Request.Context(), token)
+			authCtx, hasSpaceContext, err := resolveAuthContext(c.Request.Context(), resolver, token)
 			if err != nil {
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 					"code":    5001,
@@ -90,14 +148,17 @@ func AuthMiddleware(resolver TokenResolver) gin.HandlerFunc {
 				})
 				return
 			}
-			if uid == "" {
+			if authCtx.UID == "" {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 					"code":    4010,
 					"message": "invalid or expired token",
 				})
 				return
 			}
-			userID = uid
+			userID = authCtx.UID
+			if hasSpaceContext {
+				setResolvedSpaceContext(c, authCtx)
+			}
 		}
 
 		// Allow requests without credentials (matches Python prototype behaviour);
@@ -124,7 +185,7 @@ func StrictAuthMiddleware(resolver TokenResolver) gin.HandlerFunc {
 		userID := ""
 
 		if token != "" && resolver != nil {
-			uid, err := resolver.ResolveUID(c.Request.Context(), token)
+			authCtx, hasSpaceContext, err := resolveAuthContext(c.Request.Context(), resolver, token)
 			if err != nil {
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 					"code":    5001,
@@ -132,14 +193,17 @@ func StrictAuthMiddleware(resolver TokenResolver) gin.HandlerFunc {
 				})
 				return
 			}
-			if uid == "" {
+			if authCtx.UID == "" {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 					"code":    4010,
 					"message": "invalid or expired token",
 				})
 				return
 			}
-			userID = uid
+			userID = authCtx.UID
+			if hasSpaceContext {
+				setResolvedSpaceContext(c, authCtx)
+			}
 		}
 
 		if userID == "" {
@@ -156,27 +220,100 @@ func StrictAuthMiddleware(resolver TokenResolver) gin.HandlerFunc {
 	}
 }
 
-// StrictSpaceMiddleware extracts X-Space-Id and rejects write operations without it.
-func StrictSpaceMiddleware() gin.HandlerFunc {
+// StrictSpaceMiddleware extracts X-Space-Id (or legacy X-Org-Id) and enforces
+// BOTH that space_id is non-empty AND that the authenticated user is a verified
+// member of that space (fail-closed 403 otherwise).
+func StrictSpaceMiddleware(checkers ...SpaceMembershipChecker) gin.HandlerFunc {
+	var fallbackChecker SpaceMembershipChecker
+	for _, ch := range checkers {
+		if ch != nil {
+			fallbackChecker = ch
+			break
+		}
+	}
+
 	return func(c *gin.Context) {
-		spaceID := c.GetHeader("X-Space-Id")
+		spaceID := strings.TrimSpace(c.GetHeader("X-Space-Id"))
 		if spaceID == "" {
-			spaceID = c.GetHeader("X-Org-Id")
+			spaceID = strings.TrimSpace(c.GetHeader("X-Org-Id"))
 		}
 
-		if spaceID == "" && isWriteMethod(c.Request.Method) {
+		if spaceID == "" {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"code":    40001,
-				"message": "X-Space-Id header required for write operations",
+				"message": "X-Space-Id header required",
 			})
 			return
 		}
 
-		c.Set("space_id", spaceID)
-		c.Next()
-	}
-}
+		userID := strings.TrimSpace(GetUserID(c))
+		if userID == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"code":    401,
+				"message": "authentication required",
+			})
+			return
+		}
 
-func isWriteMethod(method string) bool {
-	return method == "POST" || method == "PUT" || method == "DELETE"
+		if c.GetBool(ctxKeyUserSpacesVerified) {
+			if rawSpaces, ok := c.Get(ctxKeyUserSpaces); ok {
+				if spaceSet, ok := rawSpaces.(map[string]struct{}); ok {
+					if _, isMember := spaceSet[spaceID]; isMember {
+						c.Set("space_id", spaceID)
+						c.Next()
+						return
+					}
+				}
+			}
+			// If the server truncated the spaces list at its policy cap, fall
+			// back to an explicit membership checker when configured.
+			if c.GetBool(ctxKeyUserSpacesTruncated) && fallbackChecker != nil {
+				isMember, err := fallbackChecker.IsSpaceMember(c.Request.Context(), userID, spaceID)
+				if err != nil {
+					c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+						"code":    5001,
+						"message": "space membership verification error",
+					})
+					return
+				}
+				if isMember {
+					c.Set("space_id", spaceID)
+					c.Next()
+					return
+				}
+			}
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"code":    40300,
+				"message": "not a member of this space",
+			})
+			return
+		}
+
+		if fallbackChecker != nil {
+			isMember, err := fallbackChecker.IsSpaceMember(c.Request.Context(), userID, spaceID)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+					"code":    5001,
+					"message": "space membership verification error",
+				})
+				return
+			}
+			if !isMember {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"code":    40300,
+					"message": "not a member of this space",
+				})
+				return
+			}
+			c.Set("space_id", spaceID)
+			c.Next()
+			return
+		}
+
+		// Fail-closed: never trust client-supplied X-Space-Id without verified membership.
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"code":    40300,
+			"message": "space membership verification required",
+		})
+	}
 }

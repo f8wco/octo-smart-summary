@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/Mininglamp-OSS/octo-smart-summary/internal/config"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/middleware"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/streaming"
 	"github.com/gin-gonic/gin"
@@ -36,9 +35,9 @@ func (h *StreamHandler) Ingest(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "summary stream hub not configured"})
 		return
 	}
-	if expected := strings.TrimSpace(os.Getenv("SUMMARY_STREAM_INTERNAL_TOKEN")); expected != "" {
-		got := c.GetHeader("X-Internal-Token")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+	if expected := config.ResolveInternalTokenFromEnv(); expected != "" {
+		got := middleware.ExtractInternalToken(c)
+		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}

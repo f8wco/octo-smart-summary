@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"log"
@@ -116,6 +115,7 @@ var errDraftRegenerating = errors.New("personal draft regenerating")
 type PersonalHandler struct {
 	db               *gorm.DB
 	workerTriggerURL string
+	internalToken    string
 	hub              *ws.Hub
 	llm              *service.LLMClient
 }
@@ -127,6 +127,11 @@ func NewPersonalHandler(db *gorm.DB, workerTriggerURL string, hub *ws.Hub) *Pers
 
 func (h *PersonalHandler) SetLLM(llm *service.LLMClient) {
 	h.llm = llm
+}
+
+// SetInternalToken configures the shared X-Internal-Token sent to worker-trigger.
+func (h *PersonalHandler) SetInternalToken(token string) {
+	h.internalToken = strings.TrimSpace(token)
 }
 
 func (h *PersonalHandler) parseTaskID(c *gin.Context) (int64, bool) {
@@ -1187,7 +1192,7 @@ func (h *PersonalHandler) triggerWorker(req model.WorkerTriggerRequest) {
 		log.Printf("[personal] marshal trigger: %v", err)
 		return
 	}
-	resp, err := triggerClient.Post(h.workerTriggerURL, "application/json", bytes.NewReader(body))
+	resp, err := postWorkerTrigger(h.workerTriggerURL, h.internalToken, body)
 	if err != nil {
 		log.Printf("[personal] trigger worker POST failed: %v", err)
 		return

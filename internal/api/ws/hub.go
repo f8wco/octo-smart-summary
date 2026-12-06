@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/middleware"
-	"github.com/Mininglamp-OSS/octo-smart-summary/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"gorm.io/gorm"
@@ -19,10 +19,6 @@ const (
 	EventMetaSummaryUpdated    = "META_SUMMARY_UPDATED"
 	EventMemberSubmitted       = "MEMBER_SUBMITTED"
 )
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
 
 // connWrapper adds a write mutex to a websocket connection.
 type connWrapper struct {
@@ -44,21 +40,43 @@ func (cw *connWrapper) writeMessage(msgType int, data []byte) error {
 	return cw.conn.WriteMessage(msgType, data)
 }
 
-// Hub manages WebSocket subscriptions per task_id with space isolation.
+// Hub manages WebSocket subscriptions per task_id with space & participant isolation.
 type Hub struct {
-	mu    sync.RWMutex
-	subs  map[int64]map[*connWrapper]bool
-	conns map[*connWrapper]bool
-	db    *gorm.DB
+	mu           sync.RWMutex
+	subs         map[int64]map[*connWrapper]bool
+	conns        map[*connWrapper]bool
+	db           *gorm.DB
+	originPolicy *middleware.OriginPolicy
 }
 
-// NewHub creates a new WebSocket hub.
+// NewHub creates a new WebSocket hub initialized with the CORS_ALLOWED_ORIGINS
+// origin policy from the environment (same-origin allowed by default).
 func NewHub(db *gorm.DB) *Hub {
 	return &Hub{
-		subs:  make(map[int64]map[*connWrapper]bool),
-		conns: make(map[*connWrapper]bool),
-		db:    db,
+		subs:         make(map[int64]map[*connWrapper]bool),
+		conns:        make(map[*connWrapper]bool),
+		db:           db,
+		originPolicy: middleware.NewOriginPolicyFromEnv(),
 	}
+}
+
+// SetOriginPolicy configures the allowed cross-origin browser origins for
+// WebSocket upgrades. Same-origin and non-browser (empty Origin) requests
+// remain permitted. Wildcard "*" is honored only outside prod/production.
+func (h *Hub) SetOriginPolicy(allowedOrigins []string, appEnv string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.originPolicy = middleware.NewOriginPolicy(allowedOrigins, appEnv)
+}
+
+func (h *Hub) checkOrigin(r *http.Request) bool {
+	h.mu.RLock()
+	policy := h.originPolicy
+	h.mu.RUnlock()
+	if policy == nil {
+		policy = middleware.NewOriginPolicyFromEnv()
+	}
+	return policy.CheckWebSocketOrigin(r)
 }
 
 type wsMessage struct {
@@ -66,30 +84,52 @@ type wsMessage struct {
 	TaskIDs []int64 `json:"task_ids,omitempty"`
 }
 
-// taskBelongsToSpace verifies that a task belongs to the given space.
-func (h *Hub) taskBelongsToSpace(taskID int64, spaceID string) bool {
-	if h.db == nil {
+// canSubscribeTask verifies that taskID belongs to spaceID (not soft-deleted)
+// AND that userID is either the task creator or an explicit participant in
+// summary_participant.
+func (h *Hub) canSubscribeTask(taskID int64, spaceID, userID string) bool {
+	if h == nil || h.db == nil || taskID <= 0 || spaceID == "" || userID == "" {
 		return false
 	}
 	var count int64
-	h.db.Model(&model.SummaryTask{}).
-		Where("id = ? AND space_id = ? AND deleted_at IS NULL", taskID, spaceID).
-		Count(&count)
-	return count > 0
+	err := h.db.Raw(`
+SELECT COUNT(1)
+FROM summary_task t
+WHERE t.id = ?
+  AND t.space_id = ?
+  AND t.deleted_at IS NULL
+  AND (
+    t.creator_id = ?
+    OR EXISTS (
+      SELECT 1 FROM summary_participant p
+      WHERE p.task_id = t.id AND p.user_id = ?
+    )
+  )
+`, taskID, spaceID, userID, userID).Scan(&count).Error
+	return err == nil && count > 0
 }
 
 // HandleWS is the gin handler for WebSocket connections.
 func (h *Hub) HandleWS(c *gin.Context) {
-	spaceID := middleware.GetSpaceID(c)
-	// Allow empty spaceID: WS will receive all events (no space isolation in that case)
+	spaceID := strings.TrimSpace(middleware.GetSpaceID(c))
+	userID := strings.TrimSpace(middleware.GetUserID(c))
+	if spaceID == "" || userID == "" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"code":    40300,
+			"message": "space and user context required",
+		})
+		return
+	}
 
+	upgrader := websocket.Upgrader{
+		CheckOrigin: h.checkOrigin,
+	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		log.Printf("[ws] upgrade error: %v", err)
 		return
 	}
 
-	userID := middleware.GetUserID(c)
 	cw := &connWrapper{conn: conn, spaceID: spaceID, userID: userID}
 
 	h.mu.Lock()
@@ -115,13 +155,15 @@ func (h *Hub) HandleWS(c *gin.Context) {
 
 		switch msg.Action {
 		case "subscribe":
-			var allowed []int64
-			var denied []int64
+			allowed := make([]int64, 0, len(msg.TaskIDs))
+			seen := make(map[int64]struct{}, len(msg.TaskIDs))
 			for _, tid := range msg.TaskIDs {
-				if h.taskBelongsToSpace(tid, cw.spaceID) {
+				if _, dup := seen[tid]; dup {
+					continue
+				}
+				seen[tid] = struct{}{}
+				if h.canSubscribeTask(tid, cw.spaceID, cw.userID) {
 					allowed = append(allowed, tid)
-				} else {
-					denied = append(denied, tid)
 				}
 			}
 			if len(allowed) > 0 {
@@ -134,11 +176,9 @@ func (h *Hub) HandleWS(c *gin.Context) {
 				}
 				h.mu.Unlock()
 			}
-			resp := gin.H{"action": "subscribed", "task_ids": allowed}
-			if len(denied) > 0 {
-				resp["denied_task_ids"] = denied
-			}
-			_ = cw.writeJSON(resp)
+			// Intentionally omit denied_task_ids to avoid leaking task existence
+			// or authorization status across spaces/users.
+			_ = cw.writeJSON(gin.H{"action": "subscribed", "task_ids": allowed})
 
 		case "unsubscribe":
 			h.mu.Lock()

@@ -1,13 +1,34 @@
 package handler
 
 import (
+	"bytes"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/api/ws"
+	"github.com/Mininglamp-OSS/octo-smart-summary/internal/config"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/model"
 	"github.com/gin-gonic/gin"
 )
+
+// postWorkerTrigger posts a JSON trigger payload to the worker internal endpoint,
+// attaching X-Internal-Token when configured (explicit token or env fallback).
+func postWorkerTrigger(triggerURL, internalToken string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, triggerURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	token := strings.TrimSpace(internalToken)
+	if token == "" {
+		token = config.ResolveInternalTokenFromEnv()
+	}
+	if token != "" {
+		req.Header.Set("X-Internal-Token", token)
+	}
+	return triggerClient.Do(req)
+}
 
 // InternalHandler handles internal endpoints (Worker → API callbacks).
 type InternalHandler struct {

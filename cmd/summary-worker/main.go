@@ -59,6 +59,14 @@ func main() {
 		"WORKER_API_CALLBACK_URL": cfg.WorkerCallbackURL,
 	})
 
+	internalToken := cfg.EffectiveInternalToken()
+	if internalToken == "" {
+		if config.IsProdEnv(cfg.AppEnv) {
+			log.Fatalf("[worker] SUMMARY_INTERNAL_TOKEN (or SUMMARY_STREAM_INTERNAL_TOKEN) is required when APP_ENV=%s", cfg.AppEnv)
+		}
+		log.Printf("[worker] WARNING: SUMMARY_INTERNAL_TOKEN is not set (APP_ENV=%s); /internal/* endpoints are unprotected in non-prod mode", cfg.AppEnv)
+	}
+
 	// Init summary DB
 	summaryDB, err := db.New(cfg.MySQLDSN)
 	if err != nil {
@@ -111,8 +119,8 @@ func main() {
 			// SUMMARY_NOTIFY_TOKEN authenticates /v1/internal/notify. Prod misconfig
 			// must fail fast; dev only warns.
 			if cfg.NotifyInternalToken == "" {
-				if cfg.AppEnv == "prod" {
-					log.Fatalf("[worker] SUMMARY_NOTIFY_ENABLED=true but SUMMARY_NOTIFY_TOKEN missing (APP_ENV=prod)")
+				if config.IsProdEnv(cfg.AppEnv) {
+					log.Fatalf("[worker] SUMMARY_NOTIFY_ENABLED=true but SUMMARY_NOTIFY_TOKEN missing (APP_ENV=%s)", cfg.AppEnv)
 				}
 				log.Printf("[worker] WARNING: SUMMARY_NOTIFY_ENABLED=true but SUMMARY_NOTIFY_TOKEN missing (APP_ENV=%s); /v1/internal/notify will 401", cfg.AppEnv)
 			}
@@ -133,11 +141,11 @@ func main() {
 	go proc.Run()
 
 	// Start scheduler (cron jobs)
-	cronSched := worker.StartScheduler(summaryDB, imDB, cfg.WorkerMaxRetry, cfg.WorkerTriggerURL, cfg.ScheduleMaxWindowDays, cfg.FeatureTeamSchedule, notifier)
+	cronSched := worker.StartScheduler(summaryDB, imDB, cfg.WorkerMaxRetry, cfg.WorkerTriggerURL, cfg.ScheduleMaxWindowDays, cfg.FeatureTeamSchedule, notifier, internalToken)
 
 	// Start internal HTTP server for worker-trigger
 	hub := ws.NewHub(summaryDB)
-	internalRouter, intH := router.SetupInternal(hub)
+	internalRouter, intH := router.SetupInternalWithToken(hub, internalToken)
 	intH.SetTriggerCh(proc.TriggerCh())
 	internalSrv := &http.Server{
 		Addr:    cfg.WorkerListenAllInterfaces + ":" + cfg.WorkerInternalPort,

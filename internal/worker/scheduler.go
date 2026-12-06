@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mininglamp-OSS/octo-smart-summary/internal/config"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/model"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/notify"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/service"
@@ -24,13 +25,17 @@ var schedulerHTTPClient = &http.Client{Timeout: 5 * time.Second}
 // StartScheduler starts the 4 cron scan jobs (every 60s).
 // featureTeamSchedule, when true, lets multi-person schedules through the claim path
 // instead of disabling them (FEATURE_TEAM_SCHEDULE).
-func StartScheduler(db *gorm.DB, imDB *gorm.DB, maxRetry int, workerTriggerURL string, maxWindowDays int, featureTeamSchedule bool, notifier *notify.Notifier) *cron.Cron {
+func StartScheduler(db *gorm.DB, imDB *gorm.DB, maxRetry int, workerTriggerURL string, maxWindowDays int, featureTeamSchedule bool, notifier *notify.Notifier, internalToken ...string) *cron.Cron {
+	token := ""
+	if len(internalToken) > 0 {
+		token = strings.TrimSpace(internalToken[0])
+	}
 	c := cron.New()
 
 	c.AddFunc("@every 60s", func() { scanPendingSchedules(db, imDB, maxWindowDays, featureTeamSchedule) })
 	c.AddFunc("@every 60s", func() { scanConfirmTimeouts(db) })
 	c.AddFunc("@every 60s", func() { scanStuckTasks(db, maxRetry, notifier) })
-	c.AddFunc("@every 60s", func() { scanStuckPersonalTasks(db, workerTriggerURL) })
+	c.AddFunc("@every 60s", func() { scanStuckPersonalTasks(db, workerTriggerURL, token) })
 	if notifier != nil {
 		// Background sweep for the notify state machine. Re-attempts rows stuck
 		// at status='failed' with retry budget remaining (the synchronous worker
@@ -460,7 +465,11 @@ func scanStuckTasks(db *gorm.DB, maxRetry int, notifier *notify.Notifier) {
 
 // scanStuckPersonalTasks resets personal summaries stuck in processing
 // and detects accepted participants with PENDING personal_result that were never triggered.
-func scanStuckPersonalTasks(db *gorm.DB, workerTriggerURL string) {
+func scanStuckPersonalTasks(db *gorm.DB, workerTriggerURL string, internalToken ...string) {
+	token := ""
+	if len(internalToken) > 0 {
+		token = strings.TrimSpace(internalToken[0])
+	}
 	now := timezone.Now()
 	leaseTimeout := now.Add(-personalStuckLease)
 
@@ -489,7 +498,7 @@ func scanStuckPersonalTasks(db *gorm.DB, workerTriggerURL string) {
 			Type:             "personal_summary",
 			TaskID:           p.TaskID,
 			ParticipantRefID: p.ID,
-		})
+		}, token)
 	}
 
 	// M3: Detect accepted participants with PENDING personal_result > 5 minutes
@@ -509,11 +518,11 @@ func scanStuckPersonalTasks(db *gorm.DB, workerTriggerURL string) {
 			Type:             "personal_summary",
 			TaskID:           p.TaskID,
 			ParticipantRefID: p.ID,
-		})
+		}, token)
 	}
 }
 
-func schedulerTriggerWorker(workerTriggerURL string, req model.WorkerTriggerRequest) {
+func schedulerTriggerWorker(workerTriggerURL string, req model.WorkerTriggerRequest, internalToken ...string) {
 	if workerTriggerURL == "" {
 		return
 	}
@@ -522,7 +531,23 @@ func schedulerTriggerWorker(workerTriggerURL string, req model.WorkerTriggerRequ
 		log.Printf("[scheduler] marshal trigger: %v", err)
 		return
 	}
-	resp, err := schedulerHTTPClient.Post(workerTriggerURL, "application/json", bytes.NewReader(body))
+	httpReq, err := http.NewRequest(http.MethodPost, workerTriggerURL, bytes.NewReader(body))
+	if err != nil {
+		log.Printf("[scheduler] create trigger request: %v", err)
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	token := ""
+	if len(internalToken) > 0 {
+		token = strings.TrimSpace(internalToken[0])
+	}
+	if token == "" {
+		token = config.ResolveInternalTokenFromEnv()
+	}
+	if token != "" {
+		httpReq.Header.Set("X-Internal-Token", token)
+	}
+	resp, err := schedulerHTTPClient.Do(httpReq)
 	if err != nil {
 		log.Printf("[scheduler] trigger worker POST failed: %v", err)
 		return

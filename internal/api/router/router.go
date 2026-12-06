@@ -1,10 +1,12 @@
 package router
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/api/handler"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/api/ws"
+	"github.com/Mininglamp-OSS/octo-smart-summary/internal/config"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/llmobs"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/metrics"
 	"github.com/Mininglamp-OSS/octo-smart-summary/internal/middleware"
@@ -14,6 +16,23 @@ import (
 	"gorm.io/gorm"
 )
 
+type imDBSpaceChecker struct {
+	imDB *gorm.DB
+}
+
+func (c *imDBSpaceChecker) IsSpaceMember(ctx context.Context, userID, spaceID string) (bool, error) {
+	if c == nil || c.imDB == nil || userID == "" || spaceID == "" {
+		return false, nil
+	}
+	var cnt int64
+	if err := c.imDB.WithContext(ctx).Table("space_member").
+		Where("space_id = ? AND uid = ? AND status = 1", spaceID, userID).
+		Count(&cnt).Error; err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
+}
+
 // SetupPublic configures the public API router on :8080.
 // 合并上游后统一签名：customTemplateLimit(上游模板) + streamHub(上游 SSE) + agent 原始 LLM 配置
 // (agent chat/summary handler 用) + 变参 llm(上游 refine/personal 用的 *service.LLMClient，
@@ -22,38 +41,32 @@ func SetupPublic(db *gorm.DB, imDB *gorm.DB, hub *ws.Hub, authResolver middlewar
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
-	// CORS
-	r.Use(func(c *gin.Context) {
-		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type,Authorization,Token,X-Space-Id,Accept,Accept-Language,Idempotency-Key")
-		// Without this, a cross-origin browser client can read only the CORS-safelisted
-		// response headers. Retry-After is what /summaries/document/preview returns
-		// alongside 429 to say HOW LONG to back off; unexposed, the front-end gets the
-		// status but not the advice, which is the difference between a contract and a
-		// suggestion.
-		c.Header("Access-Control-Expose-Headers", "Retry-After")
-		if c.Request.Method == http.MethodOptions {
-			c.AbortWithStatus(http.StatusNoContent)
-			return
-		}
-		c.Next()
-	})
+	// CORS (allowlist-driven via CORS_ALLOWED_ORIGINS; never emits wildcard "*" by default)
+	r.Use(middleware.CORSMiddleware(nil))
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	// WebSocket (requires auth)
-	r.GET("/ws/summaries", middleware.StrictAuthMiddleware(authResolver), middleware.SpaceMiddleware(), hub.HandleWS)
-	r.GET("/ws", middleware.StrictAuthMiddleware(authResolver), middleware.SpaceMiddleware(), hub.HandleWS)
+	var spaceCheckers []middleware.SpaceMembershipChecker
+	if imDB != nil {
+		spaceCheckers = append(spaceCheckers, &imDBSpaceChecker{imDB: imDB})
+	}
+	strictSpaceMW := middleware.StrictSpaceMiddleware(spaceCheckers...)
+
+	// WebSocket (requires verified auth and verified space membership)
+	r.GET("/ws/summaries", middleware.StrictAuthMiddleware(authResolver), strictSpaceMW, hub.HandleWS)
+	r.GET("/ws", middleware.StrictAuthMiddleware(authResolver), strictSpaceMW, hub.HandleWS)
 
 	// API routes
+	internalToken := config.ResolveInternalTokenFromEnv()
 	taskH := handler.NewTaskHandler(db, imDB, workerTriggerURL)
 	taskH.SetStreamHub(streamHub)
 	taskH.SetCustomTemplateLimit(customTemplateLimit)
+	taskH.SetInternalToken(internalToken)
 	schedH := handler.NewScheduleHandlerWithFlag(db, featureTeamSchedule)
 	personalH := handler.NewPersonalHandler(db, workerTriggerURL, hub)
+	personalH.SetInternalToken(internalToken)
 	var refineLLM *service.LLMClient
 	if len(llm) > 0 {
 		refineLLM = llm[0]
@@ -76,7 +89,7 @@ func SetupPublic(db *gorm.DB, imDB *gorm.DB, hub *ws.Hub, authResolver middlewar
 	}
 
 	v1 := r.Group("/api/v1")
-	v1.Use(middleware.StrictAuthMiddleware(authResolver), middleware.StrictSpaceMiddleware())
+	v1.Use(middleware.StrictAuthMiddleware(authResolver), strictSpaceMW)
 	{
 		v1.POST("/summaries", taskH.CreateSummary)
 		// POST /summaries/agent — persist an agent-generated deliverable.
@@ -147,7 +160,7 @@ func SetupPublic(db *gorm.DB, imDB *gorm.DB, hub *ws.Hub, authResolver middlewar
 
 	// P2 routes: strict auth required
 	p2 := r.Group("/api/v1")
-	p2.Use(middleware.StrictAuthMiddleware(authResolver), middleware.StrictSpaceMiddleware())
+	p2.Use(middleware.StrictAuthMiddleware(authResolver), strictSpaceMW)
 	{
 		p2.POST("/summaries/:id/accept", personalH.Accept)
 		p2.POST("/summaries/:id/decline", personalH.Decline)
@@ -170,9 +183,10 @@ func SetupPublic(db *gorm.DB, imDB *gorm.DB, hub *ws.Hub, authResolver middlewar
 	// channel/message-level permission isolation. db backs multi-turn history.
 	agentChatH := handler.NewAgentChatHandler(db, llmApiURL, llmApiKey, llmModel, llmTimeout, llmMaxTokens, llmFallbackModels, llmTemperature, llmEnableThinking)
 	agentChatH.ConfigureSummaryWorkspace(imDB, workerTriggerURL, summaryWorkbenchEnabled)
+	agentChatH.SetInternalToken(internalToken)
 	v1.GET("/summary-workbench/capabilities", agentChatH.SummaryWorkspaceCapabilities)
 	agentGroup := r.Group("/api/v1/agent")
-	agentGroup.Use(middleware.StrictAuthMiddleware(authResolver), middleware.StrictSpaceMiddleware())
+	agentGroup.Use(middleware.StrictAuthMiddleware(authResolver), strictSpaceMW)
 	{
 		agentGroup.POST("/chat", agentChatH.Chat)
 		agentGroup.POST("/chat/stream", agentChatH.ChatStream)
@@ -193,33 +207,48 @@ func SetupPublic(db *gorm.DB, imDB *gorm.DB, hub *ws.Hub, authResolver middlewar
 	return r
 }
 
-// SetupInternal configures the internal API router on :8081.
+// SetupInternal configures the internal API router on :8081 / :8082 using the
+// internal token from SUMMARY_INTERNAL_TOKEN (falling back to
+// SUMMARY_STREAM_INTERNAL_TOKEN).
 // Returns the engine and the InternalHandler so the caller can wire the worker trigger channel.
 func SetupInternal(hub *ws.Hub, streamHub ...*streaming.Hub) (*gin.Engine, *handler.InternalHandler) {
+	return SetupInternalWithToken(hub, config.ResolveInternalTokenFromEnv(), streamHub...)
+}
+
+// SetupInternalWithToken configures the internal API router on :8081 / :8082
+// with an explicit shared internal token protecting all /internal/* routes
+// except /internal/healthz and /healthz.
+func SetupInternalWithToken(hub *ws.Hub, internalToken string, streamHub ...*streaming.Hub) (*gin.Engine, *handler.InternalHandler) {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
 	intH := handler.NewInternalHandler(hub)
-	r.GET("/internal/healthz", func(c *gin.Context) {
+	healthHandler := func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-	// Prometheus scrape target. Deliberately on the INTERNAL router only: it
-	// exposes model identifiers and failure volumes, which are operational
-	// details that should not be reachable from the public listener.
-	r.GET("/internal/metrics", func(c *gin.Context) {
-		c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		if m := llmobs.Default(); m != nil {
-			m.WritePrometheus(c.Writer)
+	}
+	r.GET("/healthz", healthHandler)
+	r.GET("/internal/healthz", healthHandler)
+
+	protected := r.Group("/internal", middleware.InternalTokenMiddleware(internalToken))
+	{
+		// Prometheus scrape target. Deliberately on the INTERNAL router only: it
+		// exposes model identifiers and failure volumes, which are operational
+		// details that should not be reachable from the public listener.
+		protected.GET("/metrics", func(c *gin.Context) {
+			c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			if m := llmobs.Default(); m != nil {
+				m.WritePrometheus(c.Writer)
+			}
+			// App-level metrics (worker timing stages, agent trace) register into
+			// the shared default registry; render them alongside the LLM metrics.
+			metrics.Default.WritePrometheus(c.Writer)
+		})
+		protected.POST("/task-event", intH.TaskEvent)
+		protected.POST("/worker-trigger", intH.WorkerTrigger)
+		if len(streamHub) > 0 && streamHub[0] != nil {
+			streamH := handler.NewStreamHandler(nil, streamHub[0])
+			protected.POST("/summary-stream", streamH.Ingest)
 		}
-		// App-level metrics (worker timing stages, agent trace) register into
-		// the shared default registry; render them alongside the LLM metrics.
-		metrics.Default.WritePrometheus(c.Writer)
-	})
-	r.POST("/internal/task-event", intH.TaskEvent)
-	r.POST("/internal/worker-trigger", intH.WorkerTrigger)
-	if len(streamHub) > 0 && streamHub[0] != nil {
-		streamH := handler.NewStreamHandler(nil, streamHub[0])
-		r.POST("/internal/summary-stream", streamH.Ingest)
 	}
 
 	return r, intH

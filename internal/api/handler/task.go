@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +41,7 @@ type TaskHandler struct {
 	db                  *gorm.DB
 	imDB                *gorm.DB
 	workerTriggerURL    string
+	internalToken       string
 	customTemplateLimit int
 	documentClient      documentSourceClient
 	// attentionCache serves the polling endpoint only. See attention.go for
@@ -52,6 +52,9 @@ type TaskHandler struct {
 }
 
 func (h *TaskHandler) SetStreamHub(hub *streaming.Hub) { h.streamHub = hub }
+
+// SetInternalToken configures the shared X-Internal-Token sent to worker-trigger.
+func (h *TaskHandler) SetInternalToken(token string) { h.internalToken = strings.TrimSpace(token) }
 
 // NewTaskHandler creates a new TaskHandler.
 func NewTaskHandler(db, imDB *gorm.DB, workerTriggerURL string) *TaskHandler {
@@ -2053,7 +2056,7 @@ func (h *TaskHandler) triggerWorker(req model.WorkerTriggerRequest) {
 		log.Printf("[task] marshal trigger: %v", err)
 		return
 	}
-	resp, err := triggerClient.Post(h.workerTriggerURL, "application/json", bytes.NewReader(body))
+	resp, err := postWorkerTrigger(h.workerTriggerURL, h.internalToken, body)
 	if err != nil {
 		log.Printf("[task] trigger worker POST failed: %v", err)
 		return

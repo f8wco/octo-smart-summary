@@ -200,3 +200,63 @@ func TestMapWindowFitsReserve(t *testing.T) {
 		t.Error("a window one below reserve+min should NOT fit")
 	}
 }
+
+func TestLoad_InternalTokenFallback(t *testing.T) {
+	t.Run("prefers SUMMARY_INTERNAL_TOKEN over SUMMARY_STREAM_INTERNAL_TOKEN", func(t *testing.T) {
+		t.Setenv("SUMMARY_INTERNAL_TOKEN", "primary-test-token")
+		t.Setenv("SUMMARY_STREAM_INTERNAL_TOKEN", "legacy-stream-token")
+		cfg := Load()
+		if got := cfg.EffectiveInternalToken(); got != "primary-test-token" {
+			t.Fatalf("EffectiveInternalToken() = %q, want %q", got, "primary-test-token")
+		}
+		if got := ResolveInternalTokenFromEnv(); got != "primary-test-token" {
+			t.Fatalf("ResolveInternalTokenFromEnv() = %q, want %q", got, "primary-test-token")
+		}
+	})
+
+	t.Run("falls back to SUMMARY_STREAM_INTERNAL_TOKEN when primary unset", func(t *testing.T) {
+		t.Setenv("SUMMARY_INTERNAL_TOKEN", "")
+		t.Setenv("SUMMARY_STREAM_INTERNAL_TOKEN", "legacy-stream-token")
+		cfg := Load()
+		if got := cfg.EffectiveInternalToken(); got != "legacy-stream-token" {
+			t.Fatalf("EffectiveInternalToken() = %q, want %q", got, "legacy-stream-token")
+		}
+		if got := ResolveInternalTokenFromEnv(); got != "legacy-stream-token" {
+			t.Fatalf("ResolveInternalTokenFromEnv() = %q, want %q", got, "legacy-stream-token")
+		}
+	})
+
+	t.Run("nil config returns empty token", func(t *testing.T) {
+		var nilCfg *Config
+		if got := nilCfg.EffectiveInternalToken(); got != "" {
+			t.Fatalf("nilCfg.EffectiveInternalToken() = %q, want empty", got)
+		}
+	})
+}
+
+func TestLoad_CORSAllowedOrigins(t *testing.T) {
+	t.Setenv("CORS_ALLOWED_ORIGINS", " https://app.example.com , https://admin.example.com , ")
+	cfg := Load()
+	if len(cfg.CORSAllowedOrigins) != 2 || cfg.CORSAllowedOrigins[0] != "https://app.example.com" || cfg.CORSAllowedOrigins[1] != "https://admin.example.com" {
+		t.Fatalf("CORSAllowedOrigins = %#v, want 2 trimmed origins", cfg.CORSAllowedOrigins)
+	}
+
+	t.Setenv("CORS_ALLOWED_ORIGINS", "")
+	cfgEmpty := Load()
+	if len(cfgEmpty.CORSAllowedOrigins) != 0 {
+		t.Fatalf("CORSAllowedOrigins = %#v, want empty", cfgEmpty.CORSAllowedOrigins)
+	}
+}
+
+func TestIsProdEnv(t *testing.T) {
+	for _, v := range []string{"prod", "PROD", "production", " Production "} {
+		if !IsProdEnv(v) {
+			t.Errorf("IsProdEnv(%q) = false, want true", v)
+		}
+	}
+	for _, v := range []string{"", "dev", "development", "staging", "test"} {
+		if IsProdEnv(v) {
+			t.Errorf("IsProdEnv(%q) = true, want false", v)
+		}
+	}
+}

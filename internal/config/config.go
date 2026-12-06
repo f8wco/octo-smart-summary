@@ -61,6 +61,10 @@ type Config struct {
 	// Auth
 	OctoAPIURL string
 
+	// Security: shared internal token (API <-> Worker) & CORS allowlist
+	InternalToken      string
+	CORSAllowedOrigins []string
+
 	// LLM
 	LLMApiURL string
 	LLMApiKey string
@@ -251,7 +255,9 @@ func Load() *Config {
 		WorkerMaxRetry:             envInt("WORKER_MAX_RETRY", 3),
 		ScheduleMaxWindowDays:      envInt("SCHEDULE_MAX_WINDOW_DAYS", 30),
 		WorkerCallbackURL:          envStr("WORKER_API_CALLBACK_URL", ""),
-		SummaryStreamInternalToken: envStr("SUMMARY_STREAM_INTERNAL_TOKEN", ""),
+		InternalToken:              strings.TrimSpace(envStr("SUMMARY_INTERNAL_TOKEN", "")),
+		SummaryStreamInternalToken: strings.TrimSpace(envStr("SUMMARY_STREAM_INTERNAL_TOKEN", "")),
+		CORSAllowedOrigins:         envStrList("CORS_ALLOWED_ORIGINS", nil),
 
 		MsgTableCount: envInt("MSG_TABLE_COUNT", 5),
 
@@ -305,6 +311,10 @@ func Load() *Config {
 		MaxNotifyAttempts:   envInt("MAX_NOTIFY_ATTEMPTS", 3),
 	}
 
+	if cfg.InternalToken == "" {
+		cfg.InternalToken = cfg.SummaryStreamInternalToken
+	}
+
 	// Static token-budget sanity, surfaced ONCE here rather than per Map call:
 	// if the window cannot hold the system-prompt + completion reserve plus a
 	// minimal input, every Map/skip call will pack a floored input and overflow
@@ -315,6 +325,38 @@ func Load() *Config {
 			cfg.ResolveMapMaxTokens(), cfg.MapWindowReserve(), MapSystemPromptReserve, cfg.LLMMaxToken, minMapInputBudget)
 	}
 	return cfg
+}
+
+// IsProdEnv reports whether appEnv indicates a production deployment.
+func IsProdEnv(appEnv string) bool {
+	switch strings.ToLower(strings.TrimSpace(appEnv)) {
+	case "prod", "production":
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveInternalToken returns the shared internal service-to-service token,
+// preferring SUMMARY_INTERNAL_TOKEN and falling back to
+// SUMMARY_STREAM_INTERNAL_TOKEN so existing deployments keep working.
+func (c *Config) EffectiveInternalToken() string {
+	if c == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(c.InternalToken); t != "" {
+		return t
+	}
+	return strings.TrimSpace(c.SummaryStreamInternalToken)
+}
+
+// ResolveInternalTokenFromEnv reads SUMMARY_INTERNAL_TOKEN with fallback to
+// SUMMARY_STREAM_INTERNAL_TOKEN from process environment variables.
+func ResolveInternalTokenFromEnv() string {
+	if t := strings.TrimSpace(os.Getenv("SUMMARY_INTERNAL_TOKEN")); t != "" {
+		return t
+	}
+	return strings.TrimSpace(os.Getenv("SUMMARY_STREAM_INTERNAL_TOKEN"))
 }
 
 func ValidateRequired(fields map[string]string) {

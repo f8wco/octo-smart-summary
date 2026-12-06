@@ -842,13 +842,26 @@ func (p *Processor) executePipeline(task model.SummaryTask) error {
 }
 
 func (p *Processor) sendCallback(event model.TaskEvent) {
+	if p.cfg == nil || strings.TrimSpace(p.cfg.WorkerCallbackURL) == "" {
+		return
+	}
 	body, err := json.Marshal(event)
 	if err != nil {
 		log.Printf("[processor] marshal callback: %v", err)
 		return
 	}
 
-	resp, err := callbackClient.Post(p.cfg.WorkerCallbackURL, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, p.cfg.WorkerCallbackURL, bytes.NewReader(body))
+	if err != nil {
+		log.Printf("[processor] create callback request: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := p.cfg.EffectiveInternalToken(); token != "" {
+		req.Header.Set("X-Internal-Token", token)
+	}
+
+	resp, err := callbackClient.Do(req)
 	if err != nil {
 		log.Printf("[processor] callback POST failed: %v", err)
 		// Fallback: save event to DB

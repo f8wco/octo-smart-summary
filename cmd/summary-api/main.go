@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -50,6 +51,22 @@ func main() {
 		"WORKER_TRIGGER_URL": cfg.WorkerTriggerURL,
 	})
 
+	internalToken := cfg.EffectiveInternalToken()
+	if internalToken == "" {
+		if config.IsProdEnv(cfg.AppEnv) {
+			log.Fatalf("[api] SUMMARY_INTERNAL_TOKEN (or SUMMARY_STREAM_INTERNAL_TOKEN) is required when APP_ENV=%s", cfg.AppEnv)
+		}
+		log.Printf("[api] WARNING: SUMMARY_INTERNAL_TOKEN is not set (APP_ENV=%s); /internal/* endpoints are unprotected in non-prod mode", cfg.AppEnv)
+	}
+	if config.IsProdEnv(cfg.AppEnv) {
+		for _, origin := range cfg.CORSAllowedOrigins {
+			if strings.TrimSpace(origin) == "*" {
+				log.Printf("[api] WARNING: wildcard '*' in CORS_ALLOWED_ORIGINS is ignored when APP_ENV=%s", cfg.AppEnv)
+				break
+			}
+		}
+	}
+
 	// Init DB
 	summaryDB, err := db.New(cfg.MySQLDSN)
 	if err != nil {
@@ -83,6 +100,7 @@ func main() {
 	// Init realtime hubs. streamHub is in-memory and Phase 1 requires summary-api single-replica
 	// deployment (or sticky routing); multi-replica needs Redis Pub/Sub.
 	hub := ws.NewHub(summaryDB)
+	hub.SetOriginPolicy(cfg.CORSAllowedOrigins, cfg.AppEnv)
 	streamHub := streaming.NewHub(60 * time.Second)
 
 	// Init OctoSearch client for summary tools
@@ -133,7 +151,7 @@ func main() {
 	}
 
 	// Internal callback server (Docker network accessible for worker callbacks)
-	internalRouter, _ := router.SetupInternal(hub, streamHub)
+	internalRouter, _ := router.SetupInternalWithToken(hub, internalToken, streamHub)
 	internalSrv := &http.Server{
 		Addr:    ":" + cfg.APIInternalPort,
 		Handler: internalRouter,

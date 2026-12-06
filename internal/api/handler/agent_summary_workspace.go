@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,6 +68,7 @@ type summaryWorkspaceCoordinator struct {
 	store             *AgentWorkspaceStore
 	workflow          *service.SummaryWorkflowService
 	workerTriggerURL  string
+	internalToken     string
 	messageTableCount int
 	now               func() time.Time
 }
@@ -186,6 +186,14 @@ func (h *AgentChatHandler) ConfigureSummaryWorkspace(imDB *gorm.DB, workerTrigge
 		messageTableCount: msgTableCount,
 		now:               timezone.Now,
 	}
+}
+
+// SetInternalToken configures the shared X-Internal-Token attached to worker triggers.
+func (h *AgentChatHandler) SetInternalToken(token string) {
+	if h == nil || h.workspace == nil {
+		return
+	}
+	h.workspace.internalToken = strings.TrimSpace(token)
 }
 
 func (h *AgentChatHandler) summaryWorkspaceConfigured() bool {
@@ -2312,7 +2320,7 @@ func (w *summaryWorkspaceCoordinator) triggerWorker(req model.WorkerTriggerReque
 		log.Printf("[summary-workspace] marshal worker trigger: %v", err)
 		return err
 	}
-	resp, err := triggerClient.Post(w.workerTriggerURL, "application/json", bytes.NewReader(body))
+	resp, err := postWorkerTrigger(w.workerTriggerURL, w.internalToken, body)
 	if err != nil {
 		log.Printf("[summary-workspace] worker trigger POST failed: %v", err)
 		return err

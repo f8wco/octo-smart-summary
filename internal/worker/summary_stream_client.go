@@ -37,7 +37,7 @@ func newSummaryStreamSender(ctx context.Context, cfg *config.Config, taskID int6
 	internalToken := ""
 	if cfg != nil {
 		callbackURL = cfg.WorkerCallbackURL
-		internalToken = cfg.SummaryStreamInternalToken
+		internalToken = cfg.EffectiveInternalToken()
 	}
 	url := summaryStreamURL(callbackURL)
 	s := &summaryStreamSender{
